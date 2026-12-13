@@ -14,7 +14,7 @@ use ledger::{Ledger, Operation, Transaction};
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
     let (Some(path), None) = (args.next(), args.next()) else {
-        eprintln!("Usage: payments-engine <transactions.csv>");
+        let _ = writeln!(io::stderr(), "Usage: payments-engine <transactions.csv>");
         return ExitCode::FAILURE;
     };
 
@@ -24,7 +24,7 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("{error}");
+            let _ = writeln!(io::stderr(), "{error}");
             ExitCode::FAILURE
         }
     }
