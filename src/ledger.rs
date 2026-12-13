@@ -12,6 +12,7 @@ pub enum Operation {
     Deposit(Amount),
     Withdrawal(Amount),
     Dispute,
+    Resolve,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -84,24 +85,36 @@ impl Ledger {
                     *account = Account::new(available, account.held)?;
                 }
             }
-            Operation::Dispute => {
+            Operation::Dispute | Operation::Resolve => {
                 let Some(deposit) = self.deposits.get_mut(&transaction.tx) else {
                     return Ok(());
                 };
-                if deposit.client != client || deposit.state != DepositState::Credited {
+                if deposit.client != client {
                     return Ok(());
                 }
 
-                let available = account
-                    .available
-                    .checked_sub(deposit.amount)
-                    .ok_or("available overflow")?;
-                let held = account
-                    .held
-                    .checked_add(deposit.amount)
-                    .ok_or("held overflow")?;
-                *account = Account::new(available, held)?;
-                deposit.state = DepositState::Disputed;
+                let amount = deposit.amount;
+                match (transaction.operation, &deposit.state) {
+                    (Operation::Dispute, DepositState::Credited) => {
+                        let available = account
+                            .available
+                            .checked_sub(amount)
+                            .ok_or("available overflow")?;
+                        let held = account.held.checked_add(amount).ok_or("held overflow")?;
+                        *account = Account::new(available, held)?;
+                        deposit.state = DepositState::Disputed;
+                    }
+                    (Operation::Resolve, DepositState::Disputed) => {
+                        let available = account
+                            .available
+                            .checked_add(amount)
+                            .ok_or("available overflow")?;
+                        let held = account.held.checked_sub(amount).ok_or("held overflow")?;
+                        *account = Account::new(available, held)?;
+                        deposit.state = DepositState::Credited;
+                    }
+                    _ => {}
+                }
             }
         }
         Ok(())
@@ -188,6 +201,32 @@ mod tests {
         };
         assert_eq!(ledger.accounts[&7].held, credit.amount);
         assert_eq!(ledger.deposits, HashMap::from([(1, disputed), (2, credit)]));
+    }
+
+    #[test]
+    fn resolution_restores_only_the_named_credit() {
+        let mut ledger = Ledger::default();
+        let amount = "0.1234".parse().unwrap();
+        for tx in [1, 2] {
+            ledger
+                .apply(transaction(7, tx, Operation::Deposit(amount)))
+                .unwrap();
+            ledger
+                .apply(transaction(7, tx, Operation::Dispute))
+                .unwrap();
+        }
+
+        ledger.apply(transaction(7, 1, Operation::Resolve)).unwrap();
+        let credit = Deposit {
+            client: 7,
+            amount,
+            state: DepositState::Credited,
+        };
+        let held = Deposit {
+            state: DepositState::Disputed,
+            ..credit
+        };
+        assert_eq!(ledger.deposits, HashMap::from([(1, credit), (2, held)]));
     }
 
     fn assert_overflow_is_atomic(ledger: &mut Ledger, request: Transaction) {

@@ -48,9 +48,8 @@ impl Row<'_> {
                 return Err("unexpected amount on reference");
             }
             "dispute" => Operation::Dispute,
-            "resolve" | "chargeback" => {
-                return Err("resolutions and chargebacks are not yet supported");
-            }
+            "resolve" => Operation::Resolve,
+            "chargeback" => return Err("chargebacks are not yet supported"),
             _ => return Err("unknown transaction type"),
         };
         Ok(Transaction {
