@@ -44,11 +44,12 @@ impl Row<'_> {
         let operation = match self.kind {
             "deposit" => Operation::Deposit(self.amount.parse()?),
             "withdrawal" => Operation::Withdrawal(self.amount.parse()?),
-            "dispute" | "resolve" | "chargeback" => {
-                if !self.amount.is_empty() {
-                    return Err("unexpected amount on reference");
-                }
-                return Err("disputes, resolutions and chargebacks are not yet supported");
+            "dispute" | "resolve" | "chargeback" if !self.amount.is_empty() => {
+                return Err("unexpected amount on reference");
+            }
+            "dispute" => Operation::Dispute,
+            "resolve" | "chargeback" => {
+                return Err("resolutions and chargebacks are not yet supported");
             }
             _ => return Err("unknown transaction type"),
         };
@@ -97,9 +98,13 @@ fn run(input: impl Read, output: impl Write) -> Result<(), String> {
 fn write_report(ledger: &Ledger, output: impl Write) -> io::Result<()> {
     let mut writer = BufWriter::new(output);
     writeln!(writer, "client,available,held,total,locked")?;
-    // Payments alone cannot hold funds or lock an account, so total equals available.
-    for (client, available) in ledger.accounts() {
-        writeln!(writer, "{client},{available},0.0000,{available},false")?;
+    for (client, account) in ledger.accounts() {
+        let total = account.total().map_err(io::Error::other)?;
+        writeln!(
+            writer,
+            "{client},{},{},{total},false",
+            account.available, account.held
+        )?;
     }
     writer.flush()
 }

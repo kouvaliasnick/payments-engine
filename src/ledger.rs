@@ -11,42 +11,103 @@ pub struct Transaction {
 pub enum Operation {
     Deposit(Amount),
     Withdrawal(Amount),
+    Dispute,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Account {
+    pub available: Amount,
+    pub held: Amount,
+}
+
+impl Account {
+    fn new(available: Amount, held: Amount) -> Result<Self, &'static str> {
+        let account = Self { available, held };
+        account.total()?;
+        Ok(account)
+    }
+
+    pub fn total(&self) -> Result<Amount, &'static str> {
+        self.available
+            .checked_add(self.held)
+            .ok_or("total overflow")
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Deposit {
     client: u16,
     amount: Amount,
+    state: DepositState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DepositState {
+    Credited,
+    Disputed,
 }
 
 #[derive(Default)]
 pub struct Ledger {
-    accounts: HashMap<u16, Amount>,
+    accounts: HashMap<u16, Account>,
     deposits: HashMap<u32, Deposit>,
 }
 
 impl Ledger {
     pub fn apply(&mut self, transaction: Transaction) -> Result<(), &'static str> {
         let client = transaction.client;
-        let available = self.accounts.entry(client).or_default();
+        let account = self.accounts.entry(client).or_default();
         match transaction.operation {
             Operation::Deposit(amount) => {
                 if amount > Amount::ZERO {
-                    *available = available.checked_add(amount).ok_or("balance overflow")?;
-                    self.deposits
-                        .insert(transaction.tx, Deposit { client, amount });
+                    let available = account
+                        .available
+                        .checked_add(amount)
+                        .ok_or("available overflow")?;
+                    *account = Account::new(available, account.held)?;
+                    self.deposits.insert(
+                        transaction.tx,
+                        Deposit {
+                            client,
+                            amount,
+                            state: DepositState::Credited,
+                        },
+                    );
                 }
             }
             Operation::Withdrawal(amount) => {
-                if can_withdraw(*available, amount) {
-                    *available = available.checked_sub(amount).ok_or("balance overflow")?;
+                if can_withdraw(account.available, amount) {
+                    let available = account
+                        .available
+                        .checked_sub(amount)
+                        .ok_or("available overflow")?;
+                    *account = Account::new(available, account.held)?;
                 }
+            }
+            Operation::Dispute => {
+                let Some(deposit) = self.deposits.get_mut(&transaction.tx) else {
+                    return Ok(());
+                };
+                if deposit.client != client || deposit.state != DepositState::Credited {
+                    return Ok(());
+                }
+
+                let available = account
+                    .available
+                    .checked_sub(deposit.amount)
+                    .ok_or("available overflow")?;
+                let held = account
+                    .held
+                    .checked_add(deposit.amount)
+                    .ok_or("held overflow")?;
+                *account = Account::new(available, held)?;
+                deposit.state = DepositState::Disputed;
             }
         }
         Ok(())
     }
 
-    pub fn accounts(&self) -> &HashMap<u16, Amount> {
+    pub fn accounts(&self) -> &HashMap<u16, Account> {
         &self.accounts
     }
 }
@@ -58,6 +119,14 @@ fn can_withdraw(available: Amount, amount: Amount) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn transaction(client: u16, tx: u32, operation: Operation) -> Transaction {
+        Transaction {
+            client,
+            tx,
+            operation,
+        }
+    }
 
     #[test]
     fn declines_zero_but_accepts_the_last_unit() {
@@ -72,10 +141,12 @@ mod tests {
         let first = Deposit {
             client: 42,
             amount: "1.2345".parse().unwrap(),
+            state: DepositState::Credited,
         };
         let second = Deposit {
             client: 17,
             amount: "0.0001".parse().unwrap(),
+            state: DepositState::Credited,
         };
         for (client, tx, operation) in [
             (42, 9, Operation::Deposit(first.amount)),
@@ -85,33 +156,76 @@ mod tests {
             (17, 6, Operation::Deposit(Amount::ZERO)),
             (17, 5, Operation::Deposit("-1".parse().unwrap())),
         ] {
-            ledger
-                .apply(Transaction {
-                    client,
-                    tx,
-                    operation,
-                })
-                .unwrap();
+            ledger.apply(transaction(client, tx, operation)).unwrap();
         }
         assert_eq!(ledger.deposits, HashMap::from([(9, first), (0, second)]));
     }
 
     #[test]
-    fn overflowing_credit_leaves_both_indexes_unchanged() {
+    fn only_the_owner_can_dispute_a_deposit_after_it_arrives() {
         let mut ledger = Ledger::default();
-        let credit = |tx, amount: &str| Transaction {
+        let credit = Deposit {
             client: 7,
-            tx,
-            operation: Operation::Deposit(amount.parse().unwrap()),
+            amount: "1.2345".parse().unwrap(),
+            state: DepositState::Credited,
         };
-        ledger
-            .apply(credit(1, "17014118346046923173168730371588410.5727"))
-            .unwrap();
+        for request in [
+            transaction(7, 1, Operation::Dispute),
+            transaction(7, 1, Operation::Deposit(credit.amount)),
+            transaction(7, 2, Operation::Deposit(credit.amount)),
+            transaction(8, 1, Operation::Dispute),
+        ] {
+            ledger.apply(request).unwrap();
+        }
+        assert_eq!(ledger.accounts[&7].held, Amount::ZERO);
+        assert_eq!(ledger.accounts[&8], Account::default());
+        assert_eq!(ledger.deposits[&1], credit);
+
+        ledger.apply(transaction(7, 1, Operation::Dispute)).unwrap();
+        let disputed = Deposit {
+            state: DepositState::Disputed,
+            ..credit
+        };
+        assert_eq!(ledger.accounts[&7].held, credit.amount);
+        assert_eq!(ledger.deposits, HashMap::from([(1, disputed), (2, credit)]));
+    }
+
+    fn assert_overflow_is_atomic(ledger: &mut Ledger, request: Transaction) {
         let accounts = ledger.accounts.clone();
         let deposits = ledger.deposits.clone();
 
-        assert!(ledger.apply(credit(2, "0.0001")).is_err());
+        assert!(ledger.apply(request).is_err());
         assert_eq!(ledger.accounts, accounts);
         assert_eq!(ledger.deposits, deposits);
+    }
+
+    #[test]
+    fn overflowing_credit_leaves_both_indexes_unchanged() {
+        let mut ledger = Ledger::default();
+        let max = "17014118346046923173168730371588410.5727".parse().unwrap();
+        let unit = "0.0001".parse().unwrap();
+        ledger
+            .apply(transaction(7, 1, Operation::Deposit(max)))
+            .unwrap();
+        assert_overflow_is_atomic(&mut ledger, transaction(7, 2, Operation::Deposit(unit)));
+
+        // After the hold, only the derived total would overflow.
+        ledger.apply(transaction(7, 1, Operation::Dispute)).unwrap();
+        assert_overflow_is_atomic(&mut ledger, transaction(7, 3, Operation::Deposit(unit)));
+    }
+
+    #[test]
+    fn overflowing_hold_leaves_both_indexes_unchanged() {
+        let mut ledger = Ledger::default();
+        let max = "17014118346046923173168730371588410.5727".parse().unwrap();
+        for (tx, operation) in [
+            (1, Operation::Deposit(max)),
+            (2, Operation::Withdrawal(max)),
+            (1, Operation::Dispute),
+            (3, Operation::Deposit("0.0001".parse().unwrap())),
+        ] {
+            ledger.apply(transaction(7, tx, operation)).unwrap();
+        }
+        assert_overflow_is_atomic(&mut ledger, transaction(7, 3, Operation::Dispute));
     }
 }
