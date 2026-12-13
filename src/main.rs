@@ -91,11 +91,14 @@ fn run(input: impl Read, output: impl Write) -> Result<(), String> {
             .and_then(|transaction| ledger.apply(transaction))
             .map_err(|e| format!("row {number}: {e}"))?;
     }
-    write_report(&ledger, output).map_err(|e| format!("output error: {e}"))
+    let mut writer = BufWriter::new(output);
+    let result = write_report(&ledger, &mut writer);
+    // Dropping a BufWriter after an error can retry the unwritten bytes.
+    let _ = writer.into_parts();
+    result.map_err(|e| format!("output error: {e}"))
 }
 
-fn write_report(ledger: &Ledger, output: impl Write) -> io::Result<()> {
-    let mut writer = BufWriter::new(output);
+fn write_report(ledger: &Ledger, writer: &mut impl Write) -> io::Result<()> {
     writeln!(writer, "client,available,held,total,locked")?;
     for (client, account) in ledger.accounts() {
         let total = account.total().map_err(io::Error::other)?;
@@ -111,6 +114,64 @@ fn write_report(ledger: &Ledger, output: impl Write) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PAYMENTS: &[u8] = b"type,client,tx,amount\ndeposit,7,9,2\nwithdrawal,7,2,1.25\n";
+    const REPORT: &[u8] = b"client,available,held,total,locked\n7,0.7500,0.0000,0.7500,false\n";
+
+    #[derive(Default)]
+    struct ShortWriter {
+        bytes: Vec<u8>,
+        fail_once_after_prefix: bool,
+        fail_flush: bool,
+    }
+
+    impl Write for ShortWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.fail_once_after_prefix && !self.bytes.is_empty() {
+                self.fail_once_after_prefix = false;
+                return Err(io::Error::other("write failed"));
+            }
+            let n = buf.len().min(3);
+            self.bytes.extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if self.fail_flush {
+                return Err(io::Error::other("flush failed"));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn short_writes_produce_the_complete_report() {
+        let mut writer = ShortWriter::default();
+        run(PAYMENTS, &mut writer).unwrap();
+        assert_eq!(writer.bytes, REPORT);
+    }
+
+    #[test]
+    fn a_write_error_stops_output_after_the_accepted_prefix() {
+        let mut writer = ShortWriter {
+            fail_once_after_prefix: true,
+            ..Default::default()
+        };
+        let error = run(PAYMENTS, &mut writer).unwrap_err();
+        assert_eq!(error, "output error: write failed");
+        assert_eq!(writer.bytes, b"cli");
+    }
+
+    #[test]
+    fn final_flush_error_fails_even_after_the_entire_report_was_written() {
+        let mut writer = ShortWriter {
+            fail_flush: true,
+            ..Default::default()
+        };
+        let error = run(PAYMENTS, &mut writer).unwrap_err();
+        assert_eq!(error, "output error: flush failed");
+        assert_eq!(writer.bytes, REPORT);
+    }
 
     #[test]
     fn invalid_ids_stop_at_the_first_bad_record_without_a_report() {
