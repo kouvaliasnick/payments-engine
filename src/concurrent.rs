@@ -1,4 +1,5 @@
 use std::io::{Read, Write};
+use std::mem;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
 use std::sync::mpsc::{SyncSender, sync_channel};
@@ -45,38 +46,37 @@ pub fn run_concurrent(
         return Err("at least one reader is required".into());
     }
     let readers = reader_count.min(inputs.len());
-    let pending = Mutex::new(Some((1_usize..).zip(inputs)));
+    let pending = &Mutex::new(inputs.into_iter().enumerate());
     let mut ledger = Ledger::default();
 
     thread::scope(|scope| {
         let (sender, receiver) = sync_channel(readers);
-        let mut result = Ok(());
-        for _ in 0..readers {
-            let pending = &pending;
-            let sender = sender.clone();
-            let started = thread::Builder::new().spawn_scoped(scope, move || {
-                if let Err(error) = read_streams(pending, &sender) {
-                    let _ = sender.send(Err(error));
-                }
-            });
-            if let Err(error) = started {
-                result = Err(format!("cannot start reader: {error}"));
-                break;
+        let process = || -> Result<(), String> {
+            for _ in 0..readers {
+                let sender = sender.clone();
+                let worker = move || {
+                    if let Err(error) = read_streams(pending, &sender) {
+                        let _ = sender.send(Err(error));
+                    }
+                };
+                thread::Builder::new()
+                    .spawn_scoped(scope, worker)
+                    .map_err(|e| format!("cannot start reader: {e}"))?;
             }
-        }
-        drop(sender);
+            drop(sender);
 
-        if result.is_ok() {
-            result = receiver.iter().try_for_each(|message| {
+            for message in &receiver {
                 let (stream, row, transaction) = message?;
                 ledger
                     .apply(transaction)
-                    .map_err(|e| format!("stream {stream}: row {row}: {e}"))
-            });
-        }
+                    .map_err(|e| format!("stream {stream}: row {row}: {e}"))?;
+            }
+            Ok(())
+        };
+        let result = process();
         if result.is_err() {
-            // Stop new claims before dropping the receiver wakes blocked senders.
-            let _unread = pending.lock().map_err(|_| "reader queue poisoned")?.take();
+            // Empty the queue before dropping the receiver wakes blocked senders.
+            let _unread = mem::take(&mut *pending.lock().map_err(|_| "reader queue poisoned")?);
         }
         result
     })?;
@@ -84,18 +84,15 @@ pub fn run_concurrent(
 }
 
 fn read_streams<R: Read>(
-    pending: &Mutex<Option<impl Iterator<Item = (usize, R)>>>,
+    pending: &Mutex<impl Iterator<Item = (usize, R)>>,
     sender: &SyncSender<Message>,
 ) -> Result<(), String> {
     loop {
-        let next = pending
-            .lock()
-            .map_err(|_| "reader queue poisoned")?
-            .as_mut()
-            .and_then(Iterator::next);
-        let Some((stream, input)) = next else {
+        let next = pending.lock().map_err(|_| "reader queue poisoned")?.next();
+        let Some((index, input)) = next else {
             break;
         };
+        let stream = index + 1;
         let read = || {
             input::process_transactions(input, |row, transaction| {
                 sender
