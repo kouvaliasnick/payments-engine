@@ -57,8 +57,10 @@ pub fn run(input: impl Read, output: impl Write) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::io::{self, Read, Write};
     use std::sync::mpsc;
+    use std::thread;
     use std::time::Duration;
 
     use super::{run, run_concurrent};
@@ -81,7 +83,7 @@ mod tests {
         let (deposited, funded) = mpsc::channel();
         let timeout = Duration::from_secs(5);
 
-        // Both readers must reach the gate after the deposit has been sent.
+        // Release both withdrawals only once the deposit is in the channel.
         let mut first = b"type,client,tx,amount\ndeposit,7,9,100\n"
             .as_slice()
             .chain(OnRead(move || {
@@ -112,6 +114,25 @@ mod tests {
         assert_eq!(
             output,
             b"client,available,held,total,locked\n7,-1.2500,2.0000,0.7500,false\n"
+        );
+    }
+
+    #[test]
+    fn reader_pool_reuses_threads_for_pending_streams() {
+        let (sender, threads) = mpsc::channel();
+        let inputs = (1..=16)
+            .map(|tx| {
+                let csv = format!("type,client,tx,amount\ndeposit,7,{tx},1\n");
+                io::Cursor::new(csv).chain(OnRead(|| sender.send(thread::current().id()).unwrap()))
+            })
+            .collect();
+        let mut output = Vec::new();
+        run_concurrent(inputs, &mut output, 2).unwrap();
+        let readers: HashSet<_> = threads.try_iter().collect();
+        assert!((1..=2).contains(&readers.len()));
+        assert_eq!(
+            output,
+            b"client,available,held,total,locked\n7,16.0000,0.0000,16.0000,false\n"
         );
     }
 
@@ -185,8 +206,35 @@ mod tests {
             .chain(b"deposit,8,4,1\n".as_slice())
             .chain(&mut tail);
         let error = run_concurrent(vec![input], NoOutput, 1).unwrap_err();
-        assert_eq!(error, "stream 1, row 3: available overflow");
+        assert_eq!(error, "stream 1: row 3: available overflow");
         assert_eq!(tail.attempts, 0);
+    }
+
+    #[test]
+    fn shutdown_leaves_pending_streams_unread() {
+        let (sender, closed) = mpsc::channel();
+        // The extra rows force a send on the closed channel before this input drops.
+        let overflow = include_bytes!("../tests/fixtures/e34-additional-credit/transactions.csv")
+            .as_slice()
+            .chain(b"dispute,7,1,\nresolve,7,1,\ndispute,7,1,\n".as_slice())
+            .chain(OnRead(move || sender.send(()).unwrap()));
+        let mut wait_result = None;
+        let result = &mut wait_result;
+        let header_only = b"type,client,tx,amount\n".as_slice().chain(OnRead(move || {
+            *result = Some(closed.recv_timeout(Duration::from_secs(5)));
+        }));
+        let mut pending = ReadFailure { attempts: 0 };
+        let inputs: Vec<Box<dyn Read + Send + '_>> = vec![
+            Box::new(overflow),
+            Box::new(header_only),
+            Box::new(&mut pending),
+        ];
+        let error = run_concurrent(inputs, NoOutput, 2).unwrap_err();
+        assert!(error.contains("overflow"), "{error}");
+        if let Some(result) = wait_result {
+            assert_eq!(result, Err(mpsc::RecvTimeoutError::Disconnected));
+        }
+        assert_eq!(pending.attempts, 0);
     }
 
     #[test]
