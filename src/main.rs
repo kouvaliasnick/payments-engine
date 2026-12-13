@@ -49,7 +49,7 @@ impl Row<'_> {
             }
             "dispute" => Operation::Dispute,
             "resolve" => Operation::Resolve,
-            "chargeback" => return Err("chargebacks are not yet supported"),
+            "chargeback" => Operation::Chargeback,
             _ => return Err("unknown transaction type"),
         };
         Ok(Transaction {
@@ -101,8 +101,8 @@ fn write_report(ledger: &Ledger, output: impl Write) -> io::Result<()> {
         let total = account.total().map_err(io::Error::other)?;
         writeln!(
             writer,
-            "{client},{},{},{total},false",
-            account.available, account.held
+            "{client},{},{},{total},{}",
+            account.available, account.held, account.locked
         )?;
     }
     writer.flush()

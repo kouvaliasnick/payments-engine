@@ -2,8 +2,6 @@
 
 A command-line ledger for a single asset. Each run processes one CSV file in order and reports the final balances of all clients.
 
-**Status** — Implementation is in progress. The fixtures describe the target behavior.
-
 ## Build and run
 
 ```sh

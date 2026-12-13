@@ -13,19 +13,26 @@ pub enum Operation {
     Withdrawal(Amount),
     Dispute,
     Resolve,
+    Chargeback,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Account {
     pub available: Amount,
     pub held: Amount,
+    pub locked: bool,
 }
 
 impl Account {
-    fn new(available: Amount, held: Amount) -> Result<Self, &'static str> {
-        let account = Self { available, held };
-        account.total()?;
-        Ok(account)
+    fn set_balances(&mut self, available: Amount, held: Amount) -> Result<(), &'static str> {
+        let next = Self {
+            available,
+            held,
+            ..*self
+        };
+        next.total()?;
+        *self = next;
+        Ok(())
     }
 
     pub fn total(&self) -> Result<Amount, &'static str> {
@@ -59,13 +66,14 @@ impl Ledger {
         let client = transaction.client;
         let account = self.accounts.entry(client).or_default();
         match transaction.operation {
+            Operation::Deposit(_) | Operation::Withdrawal(_) if account.locked => return Ok(()),
             Operation::Deposit(amount) => {
                 if amount > Amount::ZERO {
                     let available = account
                         .available
                         .checked_add(amount)
                         .ok_or("available overflow")?;
-                    *account = Account::new(available, account.held)?;
+                    account.set_balances(available, account.held)?;
                     self.deposits.insert(
                         transaction.tx,
                         Deposit {
@@ -82,10 +90,10 @@ impl Ledger {
                         .available
                         .checked_sub(amount)
                         .ok_or("available overflow")?;
-                    *account = Account::new(available, account.held)?;
+                    account.set_balances(available, account.held)?;
                 }
             }
-            Operation::Dispute | Operation::Resolve => {
+            Operation::Dispute | Operation::Resolve | Operation::Chargeback => {
                 let Some(deposit) = self.deposits.get_mut(&transaction.tx) else {
                     return Ok(());
                 };
@@ -101,7 +109,7 @@ impl Ledger {
                             .checked_sub(amount)
                             .ok_or("available overflow")?;
                         let held = account.held.checked_add(amount).ok_or("held overflow")?;
-                        *account = Account::new(available, held)?;
+                        account.set_balances(available, held)?;
                         deposit.state = DepositState::Disputed;
                     }
                     (Operation::Resolve, DepositState::Disputed) => {
@@ -110,8 +118,14 @@ impl Ledger {
                             .checked_add(amount)
                             .ok_or("available overflow")?;
                         let held = account.held.checked_sub(amount).ok_or("held overflow")?;
-                        *account = Account::new(available, held)?;
+                        account.set_balances(available, held)?;
                         deposit.state = DepositState::Credited;
+                    }
+                    (Operation::Chargeback, DepositState::Disputed) => {
+                        let held = account.held.checked_sub(amount).ok_or("held overflow")?;
+                        account.set_balances(account.available, held)?;
+                        account.locked = true;
+                        self.deposits.remove(&transaction.tx);
                     }
                     _ => {}
                 }
@@ -229,6 +243,27 @@ mod tests {
         assert_eq!(ledger.deposits, HashMap::from([(1, credit), (2, held)]));
     }
 
+    #[test]
+    fn chargeback_removes_only_the_reversed_deposit_and_blocks_new_credits() {
+        let mut ledger = Ledger::default();
+        let other = Deposit {
+            client: 7,
+            amount: "1.25".parse().unwrap(),
+            state: DepositState::Disputed,
+        };
+        for (tx, operation) in [
+            (1, Operation::Deposit("2".parse().unwrap())),
+            (2, Operation::Deposit(other.amount)),
+            (1, Operation::Dispute),
+            (2, Operation::Dispute),
+            (1, Operation::Chargeback),
+            (3, Operation::Deposit("3".parse().unwrap())),
+        ] {
+            ledger.apply(transaction(7, tx, operation)).unwrap();
+        }
+        assert_eq!(ledger.deposits, HashMap::from([(2, other)]));
+    }
+
     fn assert_overflow_is_atomic(ledger: &mut Ledger, request: Transaction) {
         let accounts = ledger.accounts.clone();
         let deposits = ledger.deposits.clone();
@@ -265,6 +300,25 @@ mod tests {
         ] {
             ledger.apply(transaction(7, tx, operation)).unwrap();
         }
+        assert_overflow_is_atomic(&mut ledger, transaction(7, 3, Operation::Dispute));
+    }
+
+    #[test]
+    fn dispute_underflow_after_chargeback_preserves_the_locked_ledger() {
+        let mut ledger = Ledger::default();
+        let max = "17014118346046923173168730371588410.5727".parse().unwrap();
+        let two_units = "0.0002".parse().unwrap();
+        for (tx, operation) in [
+            (1, Operation::Deposit(max)),
+            (2, Operation::Withdrawal(max)),
+            (3, Operation::Deposit(two_units)),
+            (4, Operation::Withdrawal(two_units)),
+            (1, Operation::Dispute),
+            (1, Operation::Chargeback),
+        ] {
+            ledger.apply(transaction(7, tx, operation)).unwrap();
+        }
+        assert!(ledger.accounts[&7].locked);
         assert_overflow_is_atomic(&mut ledger, transaction(7, 3, Operation::Dispute));
     }
 }
