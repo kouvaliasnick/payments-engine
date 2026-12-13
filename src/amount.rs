@@ -27,20 +27,22 @@ impl FromStr for Amount {
         let negative = text.starts_with('-');
         let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
         let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
-        if whole.is_empty() && fraction.is_empty() {
+        if (whole.is_empty() && fraction.is_empty())
+            || !whole
+                .bytes()
+                .chain(fraction.bytes())
+                .all(|b| b.is_ascii_digit())
+        {
             return Err("invalid decimal");
         }
         let fraction = fraction.trim_end_matches('0');
-        if fraction.len() > 4 && fraction.bytes().all(|b| b.is_ascii_digit()) {
+        if fraction.len() > 4 {
             return Err("amount exceeds four places of precision");
         }
 
-        // Accumulate with the sign applied so the magnitude of i128::MIN never has to fit.
+        // The positive magnitude of i128::MIN cannot fit in i128.
         let mut units = 0_i128;
         for byte in whole.bytes().chain(fraction.bytes()) {
-            if !byte.is_ascii_digit() {
-                return Err("invalid decimal");
-            }
             let digit = i128::from(byte - b'0');
             let signed_digit = if negative { -digit } else { digit };
             units = units
@@ -83,8 +85,8 @@ mod tests {
 
     #[test]
     fn rejects_invalid_signs_and_non_digits() {
-        for text in ["+", "-.", "--1", "+-1", "1. 2", "1.000é"] {
-            assert!(text.parse::<Amount>().is_err(), "{text}");
+        for text in ["+", "-.", "--1", "+-1", "1. 2", "1.000é", "x.12345"] {
+            assert_eq!(text.parse::<Amount>(), Err("invalid decimal"), "{text}");
         }
     }
 }

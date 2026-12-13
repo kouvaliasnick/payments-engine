@@ -109,6 +109,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn invalid_ids_stop_at_the_first_bad_record_without_a_report() {
+        for ids in ["65536,2", "7,4294967296"] {
+            let input =
+                format!("type,client,tx,amount\ndeposit,7,1,1\ndeposit,{ids},2\ndeposit,7,3,");
+            let mut output = Vec::new();
+            let error = run(input.as_bytes(), &mut output).unwrap_err();
+            assert!(error.starts_with("row 2:"), "{error}");
+            assert!(output.is_empty());
+        }
+    }
+
+    #[test]
     fn withdrawal_limits_are_per_client_and_exact_to_one_unit() {
         let input = b"type,client,tx,amount
 deposit,0,4294967295,2
