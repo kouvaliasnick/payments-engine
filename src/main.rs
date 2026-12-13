@@ -9,7 +9,7 @@ use std::process::ExitCode;
 use csv::{ReaderBuilder, StringRecord, Trim};
 use serde::Deserialize;
 
-use ledger::Ledger;
+use ledger::{Ledger, Operation, Transaction};
 
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
@@ -35,9 +35,29 @@ struct Row<'a> {
     #[serde(rename = "type")]
     kind: &'a str,
     client: u16,
-    #[serde(rename = "tx")]
-    _tx: u32,
+    tx: u32,
     amount: &'a str,
+}
+
+impl Row<'_> {
+    fn into_transaction(self) -> Result<Transaction, &'static str> {
+        let operation = match self.kind {
+            "deposit" => Operation::Deposit(self.amount.parse()?),
+            "withdrawal" => Operation::Withdrawal(self.amount.parse()?),
+            "dispute" | "resolve" | "chargeback" => {
+                if !self.amount.is_empty() {
+                    return Err("unexpected amount on reference");
+                }
+                return Err("disputes, resolutions and chargebacks are not yet supported");
+            }
+            _ => return Err("unknown transaction type"),
+        };
+        Ok(Transaction {
+            client: self.client,
+            tx: self.tx,
+            operation,
+        })
+    }
 }
 
 fn run(input: impl Read, output: impl Write) -> Result<(), String> {
@@ -67,18 +87,8 @@ fn run(input: impl Read, output: impl Write) -> Result<(), String> {
         let row: Row = record
             .deserialize(Some(&headers))
             .map_err(|e| format!("row {number}: {e}"))?;
-        if row.kind != "deposit" {
-            return Err(format!(
-                "row {number}: unsupported transaction type {:?}",
-                row.kind
-            ));
-        }
-        let amount = row
-            .amount
-            .parse()
-            .map_err(|e| format!("row {number}: {e}"))?;
-        ledger
-            .deposit(row.client, amount)
+        row.into_transaction()
+            .and_then(|transaction| ledger.apply(transaction))
             .map_err(|e| format!("row {number}: {e}"))?;
     }
     write_report(&ledger, output).map_err(|e| format!("output error: {e}"))
@@ -87,8 +97,37 @@ fn run(input: impl Read, output: impl Write) -> Result<(), String> {
 fn write_report(ledger: &Ledger, output: impl Write) -> io::Result<()> {
     let mut writer = BufWriter::new(output);
     writeln!(writer, "client,available,held,total,locked")?;
+    // Payments alone cannot hold funds or lock an account, so total equals available.
     for (client, available) in ledger.accounts() {
         writeln!(writer, "{client},{available},0.0000,{available},false")?;
     }
     writer.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn withdrawal_limits_are_per_client_and_exact_to_one_unit() {
+        let input = b"type,client,tx,amount
+deposit,0,4294967295,2
+deposit,65535,3,2
+withdrawal,65535,1,2.0001
+withdrawal,0,0,2";
+        let mut output = Vec::new();
+        run(&input[..], &mut output).unwrap();
+        let report = String::from_utf8(output).unwrap();
+        let mut rows = report.lines();
+        assert_eq!(rows.next(), Some("client,available,held,total,locked"));
+        let mut accounts: Vec<_> = rows.collect();
+        accounts.sort_unstable();
+        assert_eq!(
+            accounts,
+            [
+                "0,0.0000,0.0000,0.0000,false",
+                "65535,2.0000,0.0000,2.0000,false",
+            ]
+        );
+    }
 }
