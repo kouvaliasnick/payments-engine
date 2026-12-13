@@ -60,6 +60,33 @@ fn one_reader_preserves_order_and_deposit_history_across_streams() {
 }
 
 #[test]
+fn two_readers_share_a_deposit_and_its_dispute() {
+    let (deposit_sent, wait_for_deposit) = mpsc::channel();
+    let (dispute_sent, wait_for_dispute) = mpsc::channel();
+    let timeout = Duration::from_secs(5);
+
+    // Each reader signals on the read after sending its complete CSV row.
+    let mut first = b"type,client,tx,amount\ndeposit,7,9,100\n"
+        .as_slice()
+        .chain(OnRead(move || {
+            deposit_sent.send(()).unwrap();
+            wait_for_dispute.recv_timeout(timeout).unwrap();
+        }))
+        .chain(b"withdrawal,7,2,80\n".as_slice());
+    let mut second = OnRead(move || wait_for_deposit.recv_timeout(timeout).unwrap())
+        .chain(b"type,client,tx,amount\ndispute,7,9,\n".as_slice())
+        .chain(OnRead(move || dispute_sent.send(()).unwrap()));
+
+    let inputs: Vec<&mut (dyn Read + Send)> = vec![&mut first, &mut second];
+    let mut output = Vec::new();
+    run_concurrent(inputs, &mut output, 2).unwrap();
+    assert_eq!(
+        output,
+        b"client,available,held,total,locked\n7,0.0000,100.0000,100.0000,false\n"
+    );
+}
+
+#[test]
 fn reader_pool_reuses_threads_for_pending_streams() {
     let (sender, threads) = mpsc::channel();
     let inputs = (1..=16)
