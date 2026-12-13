@@ -75,8 +75,9 @@ pub fn run_concurrent(
         };
         let result = process();
         if result.is_err() {
-            // Empty the queue before dropping the receiver wakes blocked senders.
+            // Stop new claims, then wake blocked senders before unused inputs drop.
             let _unread = mem::take(&mut *pending.lock().map_err(|_| "reader queue poisoned")?);
+            drop(receiver);
         }
         result
     })?;

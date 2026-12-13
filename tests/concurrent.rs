@@ -146,3 +146,42 @@ fn shutdown_leaves_pending_streams_unread() {
     }
     assert_eq!(pending.attempts, 0);
 }
+
+#[test]
+fn shutdown_releases_blocked_senders_before_dropping_pending_inputs() {
+    struct Pending<'a> {
+        active: mpsc::Receiver<()>,
+        released: &'a mut bool,
+    }
+
+    impl Read for Pending<'_> {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            panic!("unexpected read of pending input")
+        }
+    }
+
+    impl Drop for Pending<'_> {
+        fn drop(&mut self) {
+            *self.released = self.active.recv_timeout(Duration::from_secs(5))
+                == Err(mpsc::RecvTimeoutError::Disconnected);
+        }
+    }
+
+    // The sender lives until the first input drops. The two extra rows fill
+    // the one-slot channel and force a send that cannot finish until shutdown.
+    let (sender, active) = mpsc::channel();
+    let first = include_bytes!("fixtures/e34-additional-credit/transactions.csv")
+        .as_slice()
+        .chain(b"dispute,7,1,\nresolve,7,1,\n".as_slice())
+        .chain(OnRead(move || sender.send(()).unwrap()));
+    let mut released = false;
+    let pending = Pending {
+        active,
+        released: &mut released,
+    };
+    let inputs: Vec<Box<dyn Read + Send + '_>> = vec![Box::new(first), Box::new(pending)];
+
+    let error = run_concurrent(inputs, NoOutput, 1).unwrap_err();
+    assert_eq!(error, "stream 1: row 3: available overflow");
+    assert!(released);
+}
