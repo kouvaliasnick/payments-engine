@@ -1,5 +1,5 @@
-//! Each call to [`run`] starts with an empty ledger. A dispute can only
-//! reference a deposit from the same input stream.
+//! Each call to [`run`] or [`run_concurrent`] starts with an empty ledger.
+//! Streams within one concurrent run share their deposit history.
 //!
 //! ```
 //! use payments_engine::run;
@@ -18,6 +18,7 @@
 //! ```
 
 mod amount;
+mod concurrent;
 mod input;
 mod ledger;
 mod output;
@@ -25,6 +26,7 @@ mod output;
 use std::io::{Read, Write};
 
 use amount::Amount;
+pub use concurrent::run_concurrent;
 use ledger::Ledger;
 
 struct Transaction {
@@ -49,18 +51,83 @@ enum Operation {
 /// A write or flush error can leave a partial report.
 pub fn run(input: impl Read, output: impl Write) -> Result<(), String> {
     let mut ledger = Ledger::default();
-    input::process_transactions(input, |transaction| ledger.apply(transaction))?;
+    input::process_transactions(input, |_, transaction| ledger.apply(transaction))?;
     output::write_report(&ledger, output)
 }
 
 #[cfg(test)]
 mod tests {
     use std::io::{self, Read, Write};
+    use std::sync::mpsc;
+    use std::time::Duration;
 
-    use super::run;
+    use super::{run, run_concurrent};
 
     const PAYMENTS: &[u8] = b"type,client,tx,amount\ndeposit,7,9,2\nwithdrawal,7,2,1.25\n";
     const REPORT: &[u8] = b"client,available,held,total,locked\n7,0.7500,0.0000,0.7500,false\n";
+
+    struct OnRead<F>(F);
+
+    impl<F: FnMut()> Read for OnRead<F> {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            (self.0)();
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn concurrent_withdrawals_share_one_available_balance() {
+        let (ready, waiting) = mpsc::channel();
+        let (deposited, funded) = mpsc::channel();
+        let timeout = Duration::from_secs(5);
+
+        // Both readers must reach the gate after the deposit has been sent.
+        let mut first = b"type,client,tx,amount\ndeposit,7,9,100\n"
+            .as_slice()
+            .chain(OnRead(move || {
+                waiting.recv_timeout(timeout).unwrap();
+                deposited.send(()).unwrap();
+            }))
+            .chain(b"withdrawal,7,2,80\n".as_slice());
+        let mut second = OnRead(move || {
+            ready.send(()).unwrap();
+            funded.recv_timeout(timeout).unwrap();
+        })
+        .chain(b"type,client,tx,amount\nwithdrawal,7,3,80\n".as_slice());
+
+        let inputs: Vec<&mut (dyn Read + Send)> = vec![&mut first, &mut second];
+        let mut output = Vec::new();
+        run_concurrent(inputs, &mut output, 2).unwrap();
+        assert_eq!(
+            output,
+            b"client,available,held,total,locked\n7,20.0000,0.0000,20.0000,false\n"
+        );
+    }
+
+    #[test]
+    fn one_reader_preserves_order_and_deposit_history_across_streams() {
+        let dispute = b"type,client,tx,amount\ndispute,7,9,\n";
+        let mut output = Vec::new();
+        run_concurrent(vec![PAYMENTS, dispute], &mut output, 1).unwrap();
+        assert_eq!(
+            output,
+            b"client,available,held,total,locked\n7,-1.2500,2.0000,0.7500,false\n"
+        );
+    }
+
+    #[test]
+    fn zero_readers_cannot_silently_discard_inputs() {
+        let error = run_concurrent(vec![PAYMENTS], NoOutput, 0).unwrap_err();
+        assert!(error.contains("reader"), "{error}");
+    }
+
+    #[test]
+    fn reader_panic_fails_the_batch_without_a_report() {
+        let input = OnRead(|| panic!("unexpected failure"));
+        let error = run_concurrent(vec![input], NoOutput, 1).unwrap_err();
+        assert!(error.contains("stream 1"), "{error}");
+        assert!(error.contains("panic"), "{error}");
+    }
 
     struct ReadFailure {
         attempts: usize,
@@ -92,6 +159,34 @@ mod tests {
         assert_eq!(tail.attempts, 1);
         assert!(error.contains("input error on row 3"), "{error}");
         assert!(error.contains("read failed"), "{error}");
+    }
+
+    #[test]
+    fn concurrent_input_error_identifies_the_stream_and_stops_before_output() {
+        let mut tail = ReadFailure { attempts: 0 };
+        let mut valid = PAYMENTS;
+        let mut failing = b"type,client,tx,amount\ndeposit,8,1,1\n"
+            .as_slice()
+            .chain(&mut tail);
+        let inputs: Vec<&mut (dyn Read + Send)> = vec![&mut valid, &mut failing];
+        let error = run_concurrent(inputs, NoOutput, 2).unwrap_err();
+        assert!(error.contains("stream 2: input error on row 2"), "{error}");
+        assert!(error.contains("read failed"), "{error}");
+        assert_eq!(tail.attempts, 1);
+    }
+
+    #[test]
+    fn overflow_stops_a_reader_with_bounded_read_ahead() {
+        let mut tail = ReadFailure { attempts: 0 };
+        // One slot in the channel and one row waiting to be sent.
+        let input = include_bytes!("../tests/fixtures/e34-additional-credit/transactions.csv")
+            .as_slice()
+            .chain(b"deposit,8,3,1\n".as_slice())
+            .chain(b"deposit,8,4,1\n".as_slice())
+            .chain(&mut tail);
+        let error = run_concurrent(vec![input], NoOutput, 1).unwrap_err();
+        assert_eq!(error, "stream 1, row 3: available overflow");
+        assert_eq!(tail.attempts, 0);
     }
 
     #[test]

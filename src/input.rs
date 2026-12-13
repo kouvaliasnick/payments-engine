@@ -37,7 +37,7 @@ impl Row<'_> {
 
 pub(crate) fn process_transactions(
     input: impl Read,
-    mut apply: impl FnMut(Transaction) -> Result<(), &'static str>,
+    mut apply: impl FnMut(u64, Transaction) -> Result<(), &'static str>,
 ) -> Result<(), String> {
     let mut reader = ReaderBuilder::new().trim(Trim::All).from_reader(input);
     let headers = reader
@@ -62,7 +62,7 @@ pub(crate) fn process_transactions(
             .deserialize(Some(&headers))
             .map_err(|e| format!("row {number}: {e}"))?;
         row.into_transaction()
-            .and_then(&mut apply)
+            .and_then(|transaction| apply(number, transaction))
             .map_err(|e| format!("row {number}: {e}"))?;
     }
     Ok(())
