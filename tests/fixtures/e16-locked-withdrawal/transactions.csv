@@ -1,0 +1,6 @@
+type,client,tx,amount
+deposit,7,91,1.0000
+deposit,7,42,2.0000
+dispute,7,91,
+chargeback,7,91,
+withdrawal,7,4294967295,0.0001

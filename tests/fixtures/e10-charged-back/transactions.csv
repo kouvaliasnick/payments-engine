@@ -1,0 +1,6 @@
+type,client,tx,amount
+deposit,7,90,10
+dispute,7,90,
+resolve,7,90,
+dispute,7,90,
+chargeback,7,90,

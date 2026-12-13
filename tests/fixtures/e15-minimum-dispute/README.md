@@ -1,0 +1,28 @@
+# A dispute cannot reserve a rejected payment of 0.0001
+
+**Given** client 7 is locked at −6 after the engine [declined the smallest positive payment](../e15-minimum-deposit/README.md).
+
+**When** a dispute references transaction 12.
+
+**Then** no hold appears and available stays at −6.
+
+## Derivation
+
+Transaction 12 contributed zero accepted funds. There is no eligible credit to reserve.
+
+| Row | Client | Event | Available | Held | Total | Locked |
+|---:|---:|---|---:|---:|---:|---|
+| 1 | 7 | Deposit 10 (tx 90) | 10 | 0 | 10 | false |
+| 2 | 7 | Withdrawal 6 (tx 50) | 4 | 0 | 4 | false |
+| 3 | 7 | Dispute tx 90 | -6 | 10 | 4 | false |
+| 4 | 7 | Chargeback tx 90 | -6 | 0 | -6 | true |
+| 5 | 7 | Deposit 0.0001 (tx 12) (declined) | -6 | 0 | -6 | true |
+| 6 | 7 | Dispute tx 12 (ignored) | -6 | 0 | -6 | true |
+
+## Counterexample
+
+Recording the rejected request as disputable would put 0.0001 on hold and reduce available to −6.0001, even with the correct total of −6.
+
+**Rules** [Why only deposits can be disputed](../../../README.md#why-only-deposits-can-be-disputed) · [What the lock prevents](../../../README.md#what-the-lock-prevents)
+
+[E15](../README.md#e15-repayment-attempts-after-a-lock) · [Transactions](transactions.csv) · [Expected stdout](accounts.csv)

@@ -1,0 +1,13 @@
+[package]
+name = "payments-engine"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+
+[dev-dependencies]
+libtest-mimic = "0.8"
+
+[[test]]
+name = "cli"
+harness = false

@@ -1,0 +1,8 @@
+type,client,tx,amount
+deposit,7,91,60
+deposit,7,42,40
+withdrawal,7,70,40
+dispute,7,42,
+withdrawal,7,72,40
+dispute,7,72,
+resolve,7,72,

@@ -1,0 +1,5 @@
+type,client,tx,amount
+deposit,7,41,10
+chargeback,7,500,
+chargeback,7,41,
+withdrawal,7,3,1
