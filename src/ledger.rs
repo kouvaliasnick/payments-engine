@@ -1,20 +1,7 @@
 use std::collections::HashMap;
 
 use crate::amount::Amount;
-
-pub struct Transaction {
-    pub client: u16,
-    pub tx: u32,
-    pub operation: Operation,
-}
-
-pub enum Operation {
-    Deposit(Amount),
-    Withdrawal(Amount),
-    Dispute,
-    Resolve,
-    Chargeback,
-}
+use crate::{Operation, Transaction};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Account {

@@ -3,7 +3,7 @@ use std::io::Read;
 use csv::{ReaderBuilder, StringRecord, Trim};
 use serde::Deserialize;
 
-use crate::ledger::{Ledger, Operation, Transaction};
+use crate::{Operation, Transaction};
 
 #[derive(Deserialize)]
 struct Row<'a> {
@@ -35,7 +35,10 @@ impl Row<'_> {
     }
 }
 
-pub(crate) fn process_transactions(input: impl Read) -> Result<Ledger, String> {
+pub(crate) fn process_transactions(
+    input: impl Read,
+    mut apply: impl FnMut(Transaction) -> Result<(), &'static str>,
+) -> Result<(), String> {
     let mut reader = ReaderBuilder::new().trim(Trim::All).from_reader(input);
     let headers = reader
         .headers()
@@ -47,7 +50,6 @@ pub(crate) fn process_transactions(input: impl Read) -> Result<Ledger, String> {
         return Err("invalid header: expected type, client, tx and amount exactly once".into());
     }
 
-    let mut ledger = Ledger::default();
     let mut record = StringRecord::new();
     for number in 1_u64.. {
         if !reader
@@ -60,8 +62,8 @@ pub(crate) fn process_transactions(input: impl Read) -> Result<Ledger, String> {
             .deserialize(Some(&headers))
             .map_err(|e| format!("row {number}: {e}"))?;
         row.into_transaction()
-            .and_then(|transaction| ledger.apply(transaction))
+            .and_then(&mut apply)
             .map_err(|e| format!("row {number}: {e}"))?;
     }
-    Ok(ledger)
+    Ok(())
 }
