@@ -68,30 +68,32 @@ impl Ledger {
         match transaction.operation {
             Operation::Deposit(_) | Operation::Withdrawal(_) if account.locked => return Ok(()),
             Operation::Deposit(amount) => {
-                if amount > Amount::ZERO {
-                    let available = account
-                        .available
-                        .checked_add(amount)
-                        .ok_or("available overflow")?;
-                    account.set_balances(available, account.held)?;
-                    self.deposits.insert(
-                        transaction.tx,
-                        Deposit {
-                            client,
-                            amount,
-                            state: DepositState::Credited,
-                        },
-                    );
+                if amount <= Amount::ZERO {
+                    return Ok(());
                 }
+                let available = account
+                    .available
+                    .checked_add(amount)
+                    .ok_or("available overflow")?;
+                account.set_balances(available, account.held)?;
+                self.deposits.insert(
+                    transaction.tx,
+                    Deposit {
+                        client,
+                        amount,
+                        state: DepositState::Credited,
+                    },
+                );
             }
             Operation::Withdrawal(amount) => {
-                if can_withdraw(account.available, amount) {
-                    let available = account
-                        .available
-                        .checked_sub(amount)
-                        .ok_or("available overflow")?;
-                    account.set_balances(available, account.held)?;
+                if !can_withdraw(account.available, amount) {
+                    return Ok(());
                 }
+                let available = account
+                    .available
+                    .checked_sub(amount)
+                    .ok_or("available overflow")?;
+                account.set_balances(available, account.held)?;
             }
             Operation::Dispute | Operation::Resolve | Operation::Chargeback => {
                 let Some(deposit) = self.deposits.get_mut(&transaction.tx) else {

@@ -29,7 +29,7 @@ fn main() -> ExitCode {
 }
 
 fn run(input: impl Read, output: impl Write) -> Result<(), String> {
-    let ledger = input::read_ledger(input)?;
+    let ledger = input::process_transactions(input)?;
     let mut writer = BufWriter::new(output);
     let result = write_report(&ledger, &mut writer);
     // Dropping a BufWriter after an error can retry the unwritten bytes.

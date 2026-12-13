@@ -16,15 +16,15 @@ struct Row<'a> {
 
 impl Row<'_> {
     fn into_transaction(self) -> Result<Transaction, &'static str> {
-        let operation = match self.kind {
-            "deposit" => Operation::Deposit(self.amount.parse()?),
-            "withdrawal" => Operation::Withdrawal(self.amount.parse()?),
-            "dispute" | "resolve" | "chargeback" if !self.amount.is_empty() => {
+        let operation = match (self.kind, self.amount) {
+            ("deposit", amount) => Operation::Deposit(amount.parse()?),
+            ("withdrawal", amount) => Operation::Withdrawal(amount.parse()?),
+            ("dispute", "") => Operation::Dispute,
+            ("resolve", "") => Operation::Resolve,
+            ("chargeback", "") => Operation::Chargeback,
+            ("dispute" | "resolve" | "chargeback", _) => {
                 return Err("unexpected amount on reference");
             }
-            "dispute" => Operation::Dispute,
-            "resolve" => Operation::Resolve,
-            "chargeback" => Operation::Chargeback,
             _ => return Err("unknown transaction type"),
         };
         Ok(Transaction {
@@ -35,18 +35,15 @@ impl Row<'_> {
     }
 }
 
-pub fn read_ledger(input: impl Read) -> Result<Ledger, String> {
+pub(crate) fn process_transactions(input: impl Read) -> Result<Ledger, String> {
     let mut reader = ReaderBuilder::new().trim(Trim::All).from_reader(input);
     let headers = reader
         .headers()
         .map_err(|e| format!("input error reading header: {e}"))?
         .clone();
     let required = ["type", "client", "tx", "amount"];
-    if headers.len() != required.len()
-        || !required
-            .iter()
-            .all(|name| headers.iter().any(|h| h == *name))
-    {
+    let has_column = |name: &str| headers.iter().any(|header| header == name);
+    if headers.len() != required.len() || !required.into_iter().all(has_column) {
         return Err("invalid header: expected type, client, tx and amount exactly once".into());
     }
 
