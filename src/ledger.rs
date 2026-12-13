@@ -264,6 +264,46 @@ mod tests {
         assert_eq!(ledger.deposits, HashMap::from([(2, other)]));
     }
 
+    #[test]
+    fn charging_back_one_client_preserves_another_clients_open_claim() {
+        let mut ledger = Ledger::default();
+        let other = Deposit {
+            client: 8,
+            amount: "1.25".parse().unwrap(),
+            state: DepositState::Disputed,
+        };
+        for request in [
+            transaction(7, 9, Operation::Deposit("2".parse().unwrap())),
+            transaction(8, 2, Operation::Deposit(other.amount)),
+            transaction(7, 9, Operation::Dispute),
+            transaction(8, 2, Operation::Dispute),
+            transaction(7, 9, Operation::Chargeback),
+        ] {
+            ledger.apply(request).unwrap();
+        }
+
+        let reversed = Account {
+            locked: true,
+            ..Account::default()
+        };
+        assert_eq!(ledger.accounts[&7], reversed);
+        assert_eq!(
+            ledger.accounts[&8],
+            Account {
+                held: other.amount,
+                ..Account::default()
+            }
+        );
+        assert_eq!(ledger.deposits.get(&2), Some(&other));
+
+        ledger
+            .apply(transaction(8, 2, Operation::Chargeback))
+            .unwrap();
+        assert_eq!(ledger.accounts[&7], reversed);
+        assert_eq!(ledger.accounts[&8], reversed);
+        assert!(ledger.deposits.is_empty());
+    }
+
     fn assert_overflow_is_atomic(ledger: &mut Ledger, request: Transaction) {
         let accounts = ledger.accounts.clone();
         let deposits = ledger.deposits.clone();
