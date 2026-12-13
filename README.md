@@ -1,6 +1,7 @@
 # Payments engine
 
-A command-line ledger for a single asset. Each run processes one CSV file in order and reports the final balances of all clients.
+Process a CSV transaction log in file order and report each client's final balance.
+Each run starts with an empty ledger and tracks one asset per client.
 
 ## Build and run
 
@@ -9,146 +10,286 @@ cargo build
 cargo run -- transactions.csv > accounts.csv
 ```
 
-The program takes one input path. On success, it writes only the account CSV to standard output and exits with status zero. Account order is immaterial.
-
-### Example
-
-A client deposits 10 and spends 6. The deposit is then disputed and charged back.
-
-```csv
-type,client,tx,amount
-deposit,7,90,10
-withdrawal,7,50,6
-dispute,7,90,
-chargeback,7,90,
-```
-
-| After | Available | Held | Total | Locked |
-|---|---:|---:|---:|---|
-| Deposit | 10 | 0 | 10 | false |
-| Withdrawal | 4 | 0 | 4 | false |
-| Dispute | −6 | 10 | 4 | false |
-| Chargeback | −6 | 0 | −6 | true |
-
-Only the final state appears in the report.
-
-```csv
-client,available,held,total,locked
-7,-6.0000,0.0000,-6.0000,true
-```
+Pass **one input path**. The report goes to stdout in any client order, with the
+columns `client,available,held,total,locked`. Diagnostics go to stderr.
 
 ## Account rules
 
-File order determines chronology, even when transaction IDs decrease. After **every row**, `total = available + held`. Held equals the sum of open disputes for that client. Ending the file leaves those holds in place.
+The [ledger](src/ledger.rs) derives **`total = available + held`** so a separately
+stored total cannot drift out of sync. Held funds equal the sum of open disputes.
+Any holds still open at the end of the file remain in the report.
 
-The table shows the effect of an accepted operation. D is the payment amount or the original amount of the referenced deposit.
-
-| Operation | Condition | Δ available | Δ held | Δ total |
-|---|---|---:|---:|---:|
-| `deposit` | Unlocked, positive amount | +D | 0 | +D |
-| `withdrawal` | Unlocked, 0 < D ≤ available | −D | 0 | −D |
-| `dispute` | Eligible deposit without an open dispute | −D | +D | 0 |
-| `resolve` | Matching open dispute | +D | −D | 0 |
-| `chargeback` | Matching open dispute | 0 | −D | −D |
-
-A valid chargeback also locks the account immediately. Declines and ignored references leave balances and locks unchanged.
-
-## Assumptions and trade-offs
+Only the deposit and withdrawal variants of [`Operation`](src/lib.rs) carry an amount.
+The ledger gets the disputed amount from the original credit. Each deposit has one
+`DepositState`, either `Credited` or `Disputed`. A chargeback removes the deposit
+from the index, preventing a second reversal.
 
 ### Payment eligibility
 
-**A valid row identifies a client even if the request fails.** Each client starts unlocked with zero balances. A [first withdrawal](tests/fixtures/e18-first-withdrawal/README.md) can establish which account to report while failing for lack of funds. This costs one account entry even for a client whose only activity is a declined payment or an unmatched reference.
+Each client's first valid row creates an unlocked account with zero balances. Even a
+[declined withdrawal](tests/fixtures/e18-first-withdrawal/README.md) or an
+[unmatched dispute](tests/fixtures/e18-first-dispute/README.md) identifies a client,
+so a mistyped ID can add an empty account to the report.
 
-Withdrawals succeed in full or leave the balance unchanged. Deposits and withdrawals require positive amounts. A negative amount would reverse the direction of the operation. Accepting a [zero deposit](tests/fixtures/e20-zero-chargeback/README.md) would allow a chargeback to freeze an account without reversing any money. The ledger has no separate authorization or verification event.
+Payments must be **positive**. Withdrawals must fit entirely within available funds.
+Even a [shortfall of 0.0001](tests/fixtures/e02-one-unit-over/README.md) blocks the
+withdrawal. The ledger declines ineligible payments and continues.
 
-### Why only deposits can be disputed
-
-We assume every hold must support both release and reversal. A reversal must cancel the original change to total. A chargeback subtracts D, which cancels a deposit of +D. A withdrawal already subtracted D. The same chargeback would debit the client twice.
-
-This rules out even a temporary hold on a withdrawal. With 60 available, an erroneous hold of 40 would block [a withdrawal of 30](tests/fixtures/e04-resolve-withdrawal/README.md). Releasing the hold later leaves 60 instead of 30. A genuine withdrawal complaint needs a separate way to credit the account.
+- Subtracting a [negative withdrawal](tests/fixtures/e27-negative-withdrawal-between-credits/README.md)
+  would create spending power.
+- A [zero deposit](tests/fixtures/e20-zero-chargeback/README.md) creates no credit to reverse.
+  Making it disputable would let a chargeback lock an account without reversing any money.
 
 ### Spending before a dispute
 
-A dispute carries no partial amount. We reserve the full original deposit, even after spending. In the [example](#example), capping the hold at 4 would leave 6 of the credit unreversed. Recording the shortfall on the same account allows available funds to become negative during a dispute and total to become negative after a chargeback.
+Client 7 spends 6 of a 10-unit deposit before disputing it.
 
-While unlocked, the client can deposit funds to cover a shortfall. Only the surplus is spendable. Each new deposit remains independently disputable.
+```sh
+cargo run -- tests/fixtures/e06-charged-back/transactions.csv
+```
+
+| After                      | Available | Held | Total | Locked |
+| -------------------------- | --------: | ---: | ----: | :----: |
+| Deposit 10                 |        10 |    0 |    10 | false  |
+| Withdraw 6                 |         4 |    0 |     4 | false  |
+| Dispute the deposit        |        −6 |   10 |     4 | false  |
+| Attempt to withdraw 0.0001 |        −6 |   10 |     4 | false  |
+| Charge back the deposit    |        −6 |    0 |    −6 | true   |
+
+**Spending leaves the original credit exposed to reversal.** The engine can refuse
+a withdrawal before funds leave. Once the client has spent 6, that debit stands
+even if the deposit is reversed. We assume the full 10 remains reversible.
+With one account, the final total must be `10 − 6 − 10 = −6`. Capping the hold
+at 4 would leave zero and hide the shortfall.
+
+Negative available funds show the potential shortfall while the dispute is open.
+A resolution restores 4 available. A chargeback makes the shortfall part of total.
+Until the account locks, a deposit can cover the deficit and only the
+[surplus](tests/fixtures/e29-spend-surplus/README.md) is spendable.
+
+## Disputes and chargebacks
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> Credited : Deposit accepted
+    Credited --> Disputed : Dispute
+    Disputed --> Credited : Resolve
+    Disputed --> [*] : Chargeback
+```
+
+### Why only deposits can be disputed
+
+We assume a hold reserves funds that may leave the account if the claim succeeds.
+Consider two accounts with 60 available and no holds. Each receives a dispute
+for 40. How much could each account lose on reversal?
+
+| Earlier payment | Balance if it stands | Balance if reversed | Amount to reserve |
+| --- | ---: | ---: | ---: |
+| Deposit of 40 | 60 | 20 | 40 |
+| Withdrawal of 40 | 60 | 100 | 0 |
+
+Only the deposit puts 40 at risk. Holding 40 for the withdrawal would block a
+[payment of 30](tests/fixtures/e04-resolve-withdrawal/README.md) that either
+outcome could cover. Releasing the hold later cannot restore that missed payment.
+
+We therefore accept disputes only on **earlier successful deposits**. Reversing
+a withdrawal would require a credit. The chargeback rule subtracts from total
+and would [debit the client twice](tests/fixtures/e05-chargeback-withdrawal/README.md).
+A negative hold would grant spending power before the claim was decided.
 
 ### Matching and settlement
 
-**The named client must own the referenced deposit.** Suppose client 1 owns transaction 10 and client 2 owns transaction 20. In [`dispute,2,10,`](tests/fixtures/e38-foreign-dispute/README.md), either ID could be wrong. Guessing could tie up the wrong client's funds. Ignoring the row protects both accounts, at the cost of delaying a genuine claim until a corrected row arrives.
+**One credit can face several claims but can be reversed only once.** A dispute
+moves the full credit from available to held. Both settlement operations require
+an open hold on the named deposit. The CSV identifies accounts and transactions.
+We assume the sender authenticates claimants and determines settlement outcomes.
 
-- Evaluate each reference when it arrives. Ignore missing or premature references permanently. Later rows can still act on the same ID.
-- Each accepted deposit can have one open dispute. Repeating it creates no second hold. Equal deposits with different IDs remain independent.
-- A resolution releases the hold. The deposit still exists, so a [new dispute](tests/fixtures/e10-reopened/README.md) can reopen it. Without a separate claim ID, a retry can look like a new dispute and a delayed settlement can affect the current hold.
-- A chargeback reverses only the specified deposit and ends its eligibility permanently. No other hold can satisfy that reference.
+| Case | Decision | Why |
+| --- | --- | --- |
+| [Unknown or premature reference](tests/fixtures/e32-dispute-before-deposit/README.md) | Ignore the reference without queuing it. Retain the named client. | File order establishes time. A later credit cannot retroactively create a hold or change an intervening withdrawal. |
+| [Client and deposit owner disagree](tests/fixtures/e38-foreign-dispute/README.md) | Ignore the reference and leave both balances unchanged. | If client 1 owns transaction 10, `dispute,2,10,` could be wrong in either field. The engine cannot tell which account the sender intended. |
+| [Repeated dispute](tests/fixtures/e08-repeated-dispute/README.md) | Keep one active hold per deposit. | A credit of 10 can lose at most 10. Holding it twice would strand 10 after one resolution. [Two distinct credits](tests/fixtures/e09-equal-credits/README.md) can each lose 10. |
+| [Dispute after resolution](tests/fixtures/e10-reopened/README.md) | Resolution returns the held amount to available. A subsequent dispute can place it on hold again. | Resolution leaves the credit intact, so another claim may be genuine. Without claim IDs, a retry can reopen a hold and a delayed settlement can close it. |
+| [Chargeback](tests/fixtures/e11-cannot-reverse-again/README.md) | Reduce held and total, leave available unchanged and lock the account permanently. | The hold already reduced available. Removing the reversed deposit from the index prevents a second reversal. |
 
 ### What the lock prevents
 
-We interpret the freeze as a **permanent block on new deposits and withdrawals**. Disputes, resolutions and chargebacks remain possible because they concern payments accepted before the lock. A resolution can increase available funds without restoring permission to spend. There is no unlock event.
+Deposits and withdrawals introduce new payment IDs and amounts. Disputes and
+settlements refer to existing credits and derive their amounts from those credits.
+We assume **the lock stops new payments while preserving earlier obligations**.
+The lock belongs to the account. Each deposit keeps its own dispute state.
 
-Consider two deposits of 100 followed by a withdrawal of 200. If both credits are reversed, total must be −200 whether the second dispute arrives [before](tests/fixtures/e14-early-chargeback/README.md) or [after](tests/fixtures/e14-late-chargeback/README.md) the first chargeback. Freezing every balance could strand an existing hold. Allowing only existing holds to settle would leave the late case at −100.
+| Case | Decision | Why |
+| --- | --- | --- |
+| [Withdrawal after a release](tests/fixtures/e12-released-funds-frozen/README.md) | Block withdrawals immediately. Continue settling open holds. | Freezing balances would strand open holds. A resolution can release 5 into available funds without restoring permission to spend the 5. |
+| [New deposit](tests/fixtures/e15-exact-deposit/README.md) | Decline even an exact repayment. | We treat deposits as requests. Matching a deficit of 6 with a deposit of 6 proves nothing about its source. Debt recovery happens separately. Ignoring settled receipts would understate the balance. |
+| [New claim on an earlier credit](tests/fixtures/e14-late-hold/README.md) | Allow the dispute, then either [resolve](tests/fixtures/e14-late-resolve/README.md) or [charge back](tests/fixtures/e14-late-chargeback/README.md) the credit. | A chargeback requires an open hold. Banning new claims would make any undisputed credit impossible to reverse after an unrelated chargeback. |
 
-We treat deposits as requests the ledger can decline. An [exact repayment](tests/fixtures/e15-exact-deposit/README.md) could itself be another reversible credit. Blocking new deposits prevents that exposure but leaves recovery of a locked deficit outside this ledger. If deposits represented funds already settled externally, ignoring them would understate the balance.
+Two deposits of 100 fund a withdrawal of 200. If both credits reverse, the total
+should be **−200** whether the second dispute arrives
+[before](tests/fixtures/e14-early-chargeback/README.md) or
+[after](tests/fixtures/e14-late-chargeback/README.md) the first chargeback.
+Refusing the later claim would leave −100 solely because of its timing.
 
-The file identifies the account, but gives no evidence of who submitted a claim. Even a false claim can place a hold if the IDs and deposit state match. Authentication and claim verification must happen upstream.
+A false claim could still reserve funds. Opening a hold preserves total and leaves
+the lock in place. Only a separate, valid chargeback can reduce the locked total.
 
 ## Input and validation
 
+The parser checks whether a request is well formed. The ledger decides whether it can take effect.
+
 ### CSV records
 
-- Require `type`, `client`, `tx` and `amount` exactly once each, in any order. Trim surrounding whitespace. Every record must have four fields.
-- Match the five operation names exactly in lowercase. Payments require an amount. References require an empty amount field, even for an unknown transaction.
-- Client IDs are unsigned 16-bit integers and transaction IDs are unsigned 32-bit integers. Zero is valid for both. Original payment IDs are assumed globally unique.
-- A valid header alone produces just the output header. An empty file fails validation.
+Include exactly `type`, `client` (`u16`), `tx` (`u32`) and `amount`, once each, in any order.
+The [parser](src/input.rs) trims whitespace and matches columns [by name](tests/fixtures/e39-reordered-columns/README.md).
+Reading swapped `client` and `tx` columns by position could pass both numeric checks
+and credit the wrong account.
 
-Rejecting extra columns detects schema changes before they can alter the meaning of the report. For example, an [input lock flag](tests/fixtures/e39-extra-locked/README.md) would introduce a second source of account state. The cost is that callers must also strip harmless metadata.
+A [header alone](tests/fixtures/e40-header-only/README.md) describes an empty batch.
+A file without a header fails.
 
-One CSV reader handles quoting and record boundaries. Validating decoded fields avoids a second parser, but an [unfinished quoted field](tests/fixtures/e48-reader-accepted-chargeback/README.md) can decode as an empty amount and allow a chargeback. Recheck that case when changing readers.
+Every row needs four fields. With `amount` last, write `dispute,7,41,`.
+An explicit empty field preserves the positions even when
+[`amount` comes second](tests/fixtures/e41-interior-amount/README.md).
+
+- `deposit` and `withdrawal` require an amount, even on a
+  [locked account](tests/fixtures/e44-locked-deposit/README.md). Treating a
+  [blank](tests/fixtures/e44-empty-deposit/README.md) as zero could conceal a debit.
+- `dispute`, `resolve` and `chargeback` require an empty amount and use the original credit.
+  Ignoring a [supplied amount of 3](tests/fixtures/e43-conflicting-dispute/README.md) on a deposit of 10
+  could turn a partial claim into a full hold.
+- [Unknown operations](tests/fixtures/e49-unknown-operation/README.md) and
+  [case changes](tests/fixtures/e50-mixed-case-deposit/README.md) fail the run.
+  Skipping an unknown operation assumes it has no financial effect. After a deposit
+  of 10, ignoring a `refund` of 3 would allow a withdrawal of 9. If the sender
+  meant a debit, only 7 would be available.
+
+The engine validates fields as decoded by the CSV reader. An
+[unfinished quote](tests/fixtures/e48-reader-accepted-chargeback/README.md)
+can therefore decode as an empty amount and allow a chargeback.
 
 ### Exact amounts
 
-The smallest unit is 0.0001. All five operations use comparisons, addition and subtraction, so integer units preserve exact values within range. A floating-point approximation could change whether a withdrawal at the spending limit succeeds.
+[`Amount`](src/amount.rs) stores signed `i128` units of 0.0001. This keeps comparisons
+exact and supports deficits. Compared with `i64`, each amount costs eight more bytes
+and gives accumulated balances more range. Output always uses four decimal places.
 
-Signed `i128` supports deficits and gives accumulated balances more headroom than `i64`. Each amount takes 16 bytes instead of 8, a cost paid for every retained deposit. The range is still finite. Use checked conversion and arithmetic for all balances, including total. If any result overflows, leave the entire row unapplied.
+- Decimals need at least one digit. A leading sign and decimal point are optional.
+  [`+.5`](tests/fixtures/e53-explicit-plus/README.md) and `1.` are valid.
+  [Exponents](tests/fixtures/e53-exponent/README.md),
+  [grouping separators](tests/fixtures/e53-quoted-grouping/README.md) and non-finite values are invalid.
+- Beyond four decimal places, only [trailing zeros](tests/fixtures/e45-fifth-zero/README.md)
+  are valid. Fixed-scale exports can pad `1.2345` to `1.23450` without changing its value.
+  With 1.2345 available, truncating a withdrawal of [1.23456](tests/fixtures/e45-fifth-nonzero/README.md)
+  would approve it. Rounding to 1.2346 would decline it. The parser rejects the input.
 
-Use digits with an optional leading sign and at most one decimal point. At least one digit is required. Accept `+.5`, `1.` and `1.234500`. Extra fractional digits must all be zero. Reject `1.23451`, exponents, grouping separators and internal spaces. Never round. Print all balances with four decimal places.
+The parser checks [input range](tests/fixtures/e35-locked-input-overflow/README.md)
+before the ledger checks eligibility. A [blocked deposit](tests/fixtures/e35-locked-credit/README.md)
+never enters the balance calculation.
 
-Validate the amount before checking eligibility, even on a locked account. Calculate only eligible changes. A [declined credit](tests/fixtures/e35-locked-credit/README.md) cannot overflow a balance it never changes.
+The ledger checks every affected balance before applying a change. Available and held
+can each fit while [their sum overflows](tests/fixtures/e34-derived-total/README.md).
+Overflow fails the run because a storage limit cannot justify declining a valid credit.
 
 ### Errors and output
 
-A declined withdrawal, a nonpositive payment or an ignored reference has a known outcome. Balances stay unchanged, so processing can safely continue without a warning.
+**Use the report only after a successful exit.**
 
-A malformed record can change the meaning of later rows. Skipping a [dispute missing its final comma](tests/fixtures/e42-short-dispute/README.md) would allow a withdrawal that the [complete record](tests/fixtures/e42-complete-dispute/README.md) blocks. Stop at the first error and withhold the entire report, even for unaffected clients. This sacrifices a partial result to avoid publishing plausible but incorrect balances.
+| CLI outcome                         | Exit    | stdout           | stderr     |
+| ----------------------------------- | ------- | ---------------- | ---------- |
+| Success, including declines         | Zero    | Report           | Empty      |
+| Argument, input or arithmetic error | Nonzero | Empty            | Diagnostic |
+| Write or flush error                | Nonzero | Possibly partial | Diagnostic |
 
-| Outcome | Exit | Standard output | Standard error |
-|---|---|---|---|
-| Success, including ordinary declines | Zero | Account CSV | Empty |
-| Missing or extra arguments | Nonzero | Empty | Usage |
-| Input failure, invalid data or overflow | Nonzero | Empty | Reason and record where applicable |
-| Write or flush failure | Nonzero | Possibly partial | Output error |
+**A report can balance perfectly and still describe the wrong history.** After a
+deposit of 10, skipping a [malformed dispute](tests/fixtures/e42-short-dispute/README.md)
+allows a withdrawal of 10. The [corrected row](tests/fixtures/e42-complete-dispute/README.md)
+holds the 10 and blocks that withdrawal. Both outcomes satisfy the balance equation.
+
+Each run owns a private in-memory ledger, so the CLI can validate and apply rows
+in one pass. On the first input or arithmetic error, it discards the ledger.
+The caller can correct and replay the file. A persistent ledger would need a
+transaction or recovery strategy to provide the same guarantee.
+
+The [writer](src/output.rs) waits for all input to succeed because the report cannot
+flag an incomplete history. This withholds results for unaffected clients too.
+Once writing starts, even a failed flush may leave a complete-looking CSV.
+
+Diagnostics go to stderr to keep redirected CSV clean. Data rows count from 1 after
+the header. Declines and ignored references stay silent to avoid per-row warnings.
+The report cannot tell callers which requests failed.
 
 ## Resource use
 
-Read one record at a time. Keep balances and a lock per client. Index each unreversed deposit by transaction ID with its owner, amount and hold status. A spent or resolved credit can still be disputed. A charged-back credit can be discarded because its ID cannot be reused and every later reference has the same effect as a missing ID.
+The reader processes one CSV record at a time. Input memory depends on the largest
+record each reader encounters.
 
-With C clients and U unreversed deposits, the ledger retains O(C + U) entries plus CSV buffers. Sparse IDs require no allocation proportional to their numeric value. An all-deposit file can still require memory proportional to its length. Independent streams each need their own state. A server could limit concurrency or store deposit history externally to bound memory use.
+Transaction IDs can span the [entire `u32` range](tests/fixtures/e37-both-id-boundaries/README.md).
+Hash maps avoid allocating space up to the largest ID. The two maps store at most
+65,536 accounts plus the unreversed deposits. Updates take expected amortized O(1)
+time, so processing N records of bounded size takes expected O(N) time.
+
+Spent and [resolved deposits](tests/fixtures/e10-reopened/README.md) remain disputable,
+even after a lock, so an all-deposit file can take linear space. A chargeback
+[removes the deposit](src/ledger.rs). The map can retain capacity, and the ledger
+can no longer distinguish a [reversed ID](tests/fixtures/e11-after-reversal-dispute/README.md)
+from an unknown one for auditing.
+
+The caller guarantees globally unique payment IDs. [Disputes and settlements](tests/fixtures/e37-zero-transaction-chargeback/README.md)
+reuse those IDs. Checking for duplicates would require retaining IDs for withdrawals
+and reversed deposits too. A duplicate deposit could overwrite an existing credit
+and strand its hold.
+
+### Multiple input streams
+
+The [CLI](src/main.rs) uses [`run`](src/lib.rs) for one file. The optional
+[`run_concurrent`](src/concurrent.rs) processes several finite streams on one ledger.
+Both paths use the same parser, ledger and report writer. The ledger takes
+transactions directly, so tests can exercise the accounting rules without CSV
+input, threads or channels.
+
+Scoped threads let readers borrow inputs for the duration of the call. A mutex
+protects only the pending inputs. Readers release it before I/O.
+
+**One thread owns the ledger.** The owner checks funds and applies each accepted
+withdrawal before processing the next transaction. Readers parse in parallel,
+but updates are sequential.
+
+With W reader threads, the channel holds at most W messages. When it fills,
+each reader can hold one more message while waiting to send. Pending inputs,
+reader buffers and deposit history also consume memory.
+
+Readers have no access to the ledger. If a reader panics and unwinds while
+processing a stream, the engine discards that reader and fails the batch
+without producing a report.
+
+**Ordering is local to each stream.** Across streams, channel receive order decides
+whether a withdrawal arrives before or after its funding deposit. Use one reader for
+ordered files or merge overlapping histories upstream using an external sequence.
+
+Idle TCP connections can occupy every reader and delay shutdown. For thousands of
+long-lived connections, a server could use asynchronous reads, connection limits
+and cancellation.
 
 ## Checking the results
 
-Run all 216 CLI tests from the crate root, or rerun one case by its folder name.
-
 ```sh
 cargo test --locked --no-fail-fast
-cargo test --locked --test cli -- --exact e01-ordinary-payments
 ```
 
-The [runner](tests/cli.rs) starts a separate process per case and shows the case name, expected and actual output, exit status and diagnostics on failure.
+The [CLI tests](tests/cli.rs) check the report, exit status and diagnostics against
+[211 fixtures](tests/fixtures/README.md). Each fixture derives its expected result and gives
+a counterexample so reviewers can check the reasoning independently of the code.
 
-- **181 successful inputs** require exit zero, empty standard error and the [expected report](tests/fixtures/README.md). The comparison ignores row order and surrounding spaces while preserving duplicate rows and all four decimal places.
-- **30 invalid inputs** require a nonzero exit, empty output and a diagnostic matching the case’s `error.txt`. Each line specifies a required phrase, including the data row where applicable. A panic or unrelated error fails the check.
-- **Five process tests** cover missing and extra arguments, a missing file, a directory as input and a closed output pipe.
+Paired cases isolate a rule by changing one input. With 3.5000 available, withdrawing
+[3.5000](tests/fixtures/e02-exact-available/README.md) leaves zero. Changing only the
+last digit to [3.5001](tests/fixtures/e02-one-unit-over/README.md) leaves all 3.5000.
 
-With 3.5000 available, [withdrawing 3.5000](tests/fixtures/e02-exact-available/README.md) leaves zero. [Requesting 3.5001](tests/fixtures/e02-one-unit-over/README.md) leaves the full balance. Together these cases catch a strict comparison at the limit and truncation of the fourth digit.
-
-Some errors are invisible in a final report. Internal tests must distinguish declining a zero withdrawal from accepting it and verify that overflow leaves balances, deposit records and locks unchanged.
+- **Unit tests** check decisions hidden by the report. Declining a zero withdrawal
+  and subtracting zero look identical in the CSV. Tests also verify that overflow
+  preserves balances, locks and deposit records.
+- **[I/O tests](tests/sequential.rs)** pass custom `Read` and `Write` implementations
+  to the library to simulate late read errors, short writes and failed flushes.
+- **[Concurrency tests](tests/concurrent.rs)** verify that two withdrawals of 80
+  against 100 leave 20 because only one can succeed.
