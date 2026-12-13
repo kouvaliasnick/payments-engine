@@ -118,6 +118,56 @@ mod tests {
     const PAYMENTS: &[u8] = b"type,client,tx,amount\ndeposit,7,9,2\nwithdrawal,7,2,1.25\n";
     const REPORT: &[u8] = b"client,available,held,total,locked\n7,0.7500,0.0000,0.7500,false\n";
 
+    struct ReadFailure {
+        attempts: usize,
+    }
+
+    impl Read for ReadFailure {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            self.attempts += 1;
+            Err(io::Error::other("read failed"))
+        }
+    }
+
+    struct NoOutput;
+
+    impl Write for NoOutput {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            panic!("unexpected write before successful EOF")
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            panic!("unexpected flush before successful EOF")
+        }
+    }
+
+    #[test]
+    fn late_read_error_withholds_the_report() {
+        let mut tail = ReadFailure { attempts: 0 };
+        let error = run(PAYMENTS.chain(&mut tail), NoOutput).unwrap_err();
+        assert_eq!(tail.attempts, 1);
+        assert!(error.contains("input error on row 3"), "{error}");
+        assert!(error.contains("read failed"), "{error}");
+    }
+
+    #[test]
+    fn fatal_input_stops_before_another_read_or_any_output() {
+        for (input, reason) in [
+            ("type,client,tx,value\n", "header"),
+            ("type,client,tx,amount\ndeposit,7,9\n", "row 1"),
+            ("type,client,tx,amount\ndeposit,7,9,1.23456\n", "precision"),
+            (
+                include_str!("../tests/fixtures/e34-additional-credit/transactions.csv"),
+                "overflow",
+            ),
+        ] {
+            let mut tail = ReadFailure { attempts: 0 };
+            let error = run(input.as_bytes().chain(&mut tail), NoOutput).unwrap_err();
+            assert!(error.contains(reason), "{error}");
+            assert_eq!(tail.attempts, 0, "{reason}");
+        }
+    }
+
     #[derive(Default)]
     struct ShortWriter {
         bytes: Vec<u8>,
@@ -178,10 +228,8 @@ mod tests {
         for ids in ["65536,2", "7,4294967296"] {
             let input =
                 format!("type,client,tx,amount\ndeposit,7,1,1\ndeposit,{ids},2\ndeposit,7,3,");
-            let mut output = Vec::new();
-            let error = run(input.as_bytes(), &mut output).unwrap_err();
+            let error = run(input.as_bytes(), NoOutput).unwrap_err();
             assert!(error.starts_with("row 2:"), "{error}");
-            assert!(output.is_empty());
         }
     }
 
