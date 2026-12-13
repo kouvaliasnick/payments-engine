@@ -2,7 +2,7 @@
 
 A command-line ledger for a single asset. Each run processes one CSV file in order and reports the final balances of all clients.
 
-**Status** — The [fixtures](tests/fixtures/README.md) describe the expected results. The executable is still a starter program. The commands below document the intended interface.
+**Status** — Implementation is in progress. The fixtures describe the target behavior.
 
 ## Build and run
 
@@ -145,7 +145,7 @@ cargo test --locked --no-fail-fast
 cargo test --locked --test cli -- --exact e01-ordinary-payments
 ```
 
-All 216 tests are expected to fail against the starter program. The [runner](tests/cli.rs) starts a separate process per case and shows the case name, expected and actual output, exit status and diagnostics on failure.
+The [runner](tests/cli.rs) starts a separate process per case and shows the case name, expected and actual output, exit status and diagnostics on failure.
 
 - **181 successful inputs** require exit zero, empty standard error and the [expected report](tests/fixtures/README.md). The comparison ignores row order and surrounding spaces while preserving duplicate rows and all four decimal places.
 - **30 invalid inputs** require a nonzero exit, empty output and a diagnostic matching the case’s `error.txt`. Each line specifies a required phrase, including the data row where applicable. A panic or unrelated error fails the check.
