@@ -14,8 +14,7 @@ judgement, I made the decision and accepted the trade-off.
 
 ## From discovery to code
 
-I used `gpt-6.3-astra` on xhigh in Codex for implementation. I remember selecting  
-`xhigh`,
+I used `gpt-6.3-astra` on xhigh in Codex for implementation.
 
 1. **[Discovery](brief-together-plan.jsonl)** — We turned the examples and
 
